@@ -292,13 +292,22 @@ import (
 // that stops four releases short is the same class of defect as a stale version — the record of
 // what shipped, disagreeing with what shipped.)
 //
+// 2.45 makes the internet verdict not-ICMP-only. Measured at NP 2026-11-07: a laptop's cable link
+// was fully working (TCP/443 open, pinned model API answering in 0.97 s) while the venue filtered
+// outbound ICMP, so `net` never said OK, wired-first never validated, and armed automation kept
+// demoting to floor — the funnel flapping against its own box's will. "Has internet" is a property
+// of the link, not of ping's privileges at a venue: the verdict is ICMP OR TCP/443 now, same source
+// binding, so the `from <src> table N` rule still decides the path probed. Lineage: 2.32's v6 badge
+// and the mesh rule that a check seeing one dimension reports the absence of THAT dimension as the
+// absence of the thing.
+//
 // BUMP THE MINOR IN THE SAME COMMIT AS THE CHANGE. 2.0 was left standing across four builds
 // that each added behaviour (e1a943e -> b4977ef), so `ver --check` read *ok/same* for two
 // binaries that were not the same code, and the version check the mesh policy exists to enable
 // could not see a pending upgrade. c-019 caught it from the outside (n-216) because a declared
 // version younger than the code it names is indistinguishable from being up to date — the exact
 // failure the policy was written to prevent, in the artefact that motivated the policy.
-const artefactVersion = "netgov/2.44"
+const artefactVersion = "netgov/2.45"
 
 // artefactRepo is the canonical home of this source. The commit is read from the build stamp.
 const artefactRepo = "github:pixmix/netgov"
@@ -2004,7 +2013,7 @@ func netOK(live bool, bind, fam string) string {
 	if !live {
 		return "-"
 	}
-	if pingVia(bind, fam) {
+	if internetOK(bind, fam) {
 		return "OK"
 	}
 	return "--"
@@ -2013,7 +2022,7 @@ func netOK(live bool, bind, fam string) string {
 // pingVia probes the internet bound to a SOURCE ADDRESS (not a device), so the
 // probe is subject to our `from <src> table N` policy rule and reflects the path
 // traffic from that uplink actually takes once apply has run.
-func pingVia(bind, fam string) bool {
+var pingVia = func(bind, fam string) bool {
 	if bind == "" {
 		return false
 	}
@@ -2024,6 +2033,38 @@ func pingVia(bind, fam string) bool {
 	_, err := run(args...)
 	return err == nil
 }
+
+// tcpVia is the 2.45 second dimension: a TCP/443 handshake to public anycast, bound to the same
+// source address so the policy rule under test decides the path. A var so tests can stub it —
+// a venue that filters ICMP is not reproducible in CI, and the failure mode is exactly "one
+// probe dimension missing", which only a stub can prove the tool survives.
+var tcpVia = func(bind, fam string) bool {
+	netw := "tcp4"
+	targets := []string{"1.1.1.1:443", "8.8.8.8:443"}
+	if fam == "6" {
+		netw = "tcp6"
+		targets = []string{"[2606:4700:4700::1111]:443", "[2001:4860:4860::8888]:443"}
+	}
+	d := net.Dialer{Timeout: 2 * time.Second}
+	if bind != "" {
+		ip := net.ParseIP(bind)
+		if ip == nil {
+			return false
+		}
+		d.LocalAddr = &net.TCPAddr{IP: ip}
+	}
+	for _, t := range targets {
+		if c, err := d.Dial(netw, t); err == nil {
+			c.Close()
+			return true
+		}
+	}
+	return false
+}
+
+// internetOK: ICMP OR TCP/443. An uplink reaching the internet by any means the venue permits is
+// UP; one dimension down is not absence of the thing (2.45, NP).
+func internetOK(bind, fam string) bool { return pingVia(bind, fam) || tcpVia(bind, fam) }
 
 func dash(s string) string {
 	if s == "" {
@@ -2618,7 +2659,7 @@ func ensureFloor(st *State) {
 	st.Patterns = append(st.Patterns, Pattern{Name: "floor", Priority: 0, Floor: true, V4: "direct", V6: blockVia})
 }
 
-func pingPlain(fam string) bool {
+var pingPlain = func(fam string) bool {
 	args := []string{"ping", "-c1", "-W2", "1.1.1.1"}
 	if fam == "6" {
 		args = []string{"ping", "-6", "-c1", "-W2", "2606:4700:4700::1111"}
@@ -2629,6 +2670,8 @@ func pingPlain(fam string) bool {
 
 // patternInternetOK: true if any non-blocked family reaches the internet via its default
 // (direct = plain ping; uplink = ping bound to that uplink's source, honouring our rules).
+func internetPlain(fam string) bool { return pingPlain(fam) || tcpVia("", fam) }
+
 func patternInternetOK(st *State, p *Pattern) bool {
 	for _, fam := range []string{"4", "6"} {
 		v := normDefault(famDefault(p, fam))
@@ -2636,13 +2679,13 @@ func patternInternetOK(st *State, p *Pattern) bool {
 			continue
 		}
 		if v == "" {
-			if pingPlain(fam) {
+			if internetPlain(fam) {
 				return true
 			}
 			continue
 		}
 		if u := upByName(st, v); u != nil {
-			if src, _, live := uplinkLive(*u, fam); live && pingVia(src, fam) {
+			if src, _, live := uplinkLive(*u, fam); live && internetOK(src, fam) {
 				return true
 			}
 		}

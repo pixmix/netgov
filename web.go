@@ -280,7 +280,7 @@ func famOf(u Uplink, fam string) famView {
 	src, gw, live := uplinkLive(u, fam)
 	fv := famView{Up: live, Src: src, GW: gw}
 	if live {
-		fv.Internet = pingVia(src, fam)
+		fv.Internet = internetOK(src, fam)
 	}
 	return fv
 }

@@ -74,6 +74,10 @@ ALLOW_V6_NETS = [ipaddress.ip_network(n) for n in (
     # positive on this gate's own first run, which is the right way to find the line.
     "2606:4700:4700::/48",   # Cloudflare DNS — the v6 reachability probe target
     "2620:fe::/48",          # Quad9, if a probe ever moves there
+    # 2.45: the v6 TCP/443 second target. Caught by the gate itself on the commit that
+    # added it — the same class as the line above: a service the TOOL dials, not a machine
+    # of ours. Google public DNS anycast.
+    "2001:4860:4860::/48",
 )]
 # A designator naming a whole ADDRESS CLASS is not a machine. `fc00::/7` is "the ULA range" and
 # `2000::/3` is "global unicast"; a routing tool cannot discuss its own rules without writing them.
