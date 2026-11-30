@@ -307,7 +307,7 @@ import (
 // could not see a pending upgrade. c-019 caught it from the outside (n-216) because a declared
 // version younger than the code it names is indistinguishable from being up to date — the exact
 // failure the policy was written to prevent, in the artefact that motivated the policy.
-const artefactVersion = "netgov/2.45"
+const artefactVersion = "netgov/2.46"
 
 // artefactRepo is the canonical home of this source. The commit is read from the build stamp.
 const artefactRepo = "github:pixmix/netgov"
@@ -354,6 +354,14 @@ const (
 	tableBase  = 100
 	tableMax   = 198
 	tableBlock = 199 // reserved: contains a blackhole default (leak-protect)
+
+	// 2.46: every uplink table also carries an unreachable default at this metric — the
+	// device default (metric 0) wins while the uplink lives; when the device dies AFTER
+	// an apply, the kernel removes its route and this unreachable becomes the table's
+	// best default, so pinned destinations FAIL CLOSED instead of falling through to
+	// main (measured live .153 26-27 Nov: a dead tunnel left table 104 routeless and
+	// pinned traffic leaked direct for ~24 h).
+	metricUnreachable = 42780
 )
 
 type Uplink struct {
@@ -1294,6 +1302,42 @@ func selFor(from string) []string {
 	return []string{"from", from}
 }
 
+// destRules merges the pattern-proof pins with the legacy rules for RENDERING (status,
+// rule list, web). Pins are authoritative for their domains (the 2.44 fail-closed
+// contract) and shadow any legacy rule for the same domain; the state itself is NOT
+// modified — st.Pins stays separate from st.Rules so pat-* can never rewrite pins.
+// 2.46: fixes the empty DESTINATION RULES display on states whose pins came through
+// the pin-store path (state.rules stays null there — measured .186/lab 30 Nov: the
+// kernel enforced the pins while status/web showed none).
+func destRules(st *State) []Rule {
+	out := make([]Rule, 0, len(st.Rules)+len(st.Pins))
+	seenDom := map[string]bool{}
+	seenFrom := map[string]bool{}
+	for _, p := range st.Pins {
+		if p.Domain == "" || seenDom[p.Domain] {
+			continue
+		}
+		seenDom[p.Domain] = true
+		out = append(out, Rule{Domain: p.Domain, Via: p.Via, Fam: p.Fam})
+	}
+	for _, r := range st.Rules {
+		if r.Domain != "" {
+			if seenDom[r.Domain] {
+				continue // the pin shadows the legacy rule for its domain
+			}
+			seenDom[r.Domain] = true
+			out = append(out, r)
+			continue
+		}
+		if r.From == "" || seenFrom[r.From] {
+			continue
+		}
+		seenFrom[r.From] = true
+		out = append(out, r)
+	}
+	return out
+}
+
 // ---- plan ----
 func planFamily(st *State, fam string) (clean, build [][]string) {
 	for _, r := range parseRules(fam) {
@@ -1333,6 +1377,10 @@ func planFamily(st *State, fam string) (clean, build [][]string) {
 		}
 		src, gw, ok := uplinkLive(u, fam)
 		if !ok {
+			// 2.46: dead/absent uplink — its table still gets the unreachable backup
+			// below (added for ALL uplink tables), so a pin landing here fail-closes.
+			build = append(build, ipfam(fam, "route", "add", "unreachable", "default",
+				"table", itoa(u.Table), "metric", itoa(metricUnreachable)))
 			continue
 		}
 		live[u.Name] = u
@@ -1345,6 +1393,12 @@ func planFamily(st *State, fam string) (clean, build [][]string) {
 		} else if gw != "" {
 			build = append(build, ipfam(fam, "route", "add", "default", "via", gw, "dev", u.Dev, "table", itoa(u.Table)))
 		}
+		// 2.46: the unreachable backup in the SAME table at a worse metric — the device
+		// default wins while the uplink lives; on post-apply device death the kernel
+		// removes the device route and this unreachable engages (fail-closed, never a
+		// silent fall-through to main). Rebuilt on every apply; flushed with the table.
+		build = append(build, ipfam(fam, "route", "add", "unreachable", "default",
+			"table", itoa(u.Table), "metric", itoa(metricUnreachable)))
 		// v4 pins the ADDRESS (it is the host's identity there); v6 pins every global PREFIX,
 		// because privacy extensions mean the address the kernel reports and the address an
 		// application actually sources from are routinely different. See v6SrcPrefixes.
@@ -1944,7 +1998,7 @@ func cmdStatus(st *State) {
 			famSummary(l6, s6, g6))
 	}
 	fmt.Println("DESTINATION RULES (domain -> uplink)")
-	for _, r := range st.Rules {
+	for _, r := range destRules(st) {
 		if r.Domain == "" {
 			continue
 		}
@@ -2372,7 +2426,7 @@ func cmdRule(st *State, args []string) {
 	}
 	switch args[0] {
 	case "list":
-		for _, r := range st.Rules {
+		for _, r := range destRules(st) {
 			key := r.Domain
 			if key == "" {
 				key = "from:" + r.From

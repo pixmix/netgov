@@ -379,7 +379,7 @@ func buildView() stateView {
 		v.WifiIf = []string{}
 	}
 
-	for _, r := range st.Rules {
+	for _, r := range destRules(st) {
 		rv := ruleView{Via: r.Via, Fam: r.Fam}
 		if r.Domain != "" {
 			rv.Kind, rv.Sel, rv.Key, rv.IPs = "dest", r.Domain, r.Domain, resolveFam(r.Domain, "4")
